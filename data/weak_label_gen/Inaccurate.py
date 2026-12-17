@@ -1,15 +1,21 @@
-"""Generate inaccurate weak labels for hyperspectral classification."""
+"""Generate inaccurate weak labels of the annotated set A (scheme of 2026-12-16).
+
+``generate_inaccurate_labels`` gives the symmetric and asymmetric noise (drawn as the 2026-10 data by
+``legacy_class_noise``), the boundary noise (``boundary_noise_labels``) and the stacked mixed noise
+(``stacked_mixed_noise``). ``_symmetric_noise_values`` / ``_asymmetric_noise_values`` stay available
+for the verification scripts.
+"""
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 from pathlib import Path
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from scipy.ndimage import (
-    binary_dilation,
     distance_transform_edt,
-    find_objects,
     gaussian_filter,
     label as connected_components,
 )
@@ -18,427 +24,462 @@ from scipy.spatial.distance import cdist
 from data.utils.progress import progress
 
 
-CONNECTIVITY_8 = np.ones((3, 3), dtype=np.uint8)
+# Holes smaller than this (pixels) neither narrow an object nor grow.
+SMALL_HOLE_AREA = 64
 
 
 def generate_inaccurate_labels(
     hsi_data,
     label_matrix,
-    noise_ratio=0.30,
-    noise_weights=[1, 1, 1],
-    max_shift=5,
-    smooth_sigma=5.0,
+    annotated_mask,
+    *,
+    class_noise_seed,
+    boundary_seed,
+    test_mask=None,
+    valid_mask=None,
+    noise_ratio=0.40,
+    boundary_move=0.5,
+    smooth_sigma=3.0,
     bg_value=0,
-    seed=None,
-    adaptive_shift_ratio=0.15,
     asym_chunk_size=200000,
     n_jobs=1,
     show_progress=True,
 ):
-    """
-    Return combined noisy labels, a uint8 noise mask, and labels with each
-    inaccurate noise type applied separately.
+    """Inaccurate labels of the annotated set A (``annotated_mask``; clean labels on A, ``bg_value`` elsewhere).
 
-    noise_type_mask encoding:
-        0 = clean, 1 = symmetric, 2 = asymmetric, 3 = boundary.
+    Returns ``(maps, stats)``; ``maps`` holds the four weak labels and the mixed map's noise-type mask:
+      symmetric_noise_labels / asymmetric_noise_labels: int(noise_ratio |A|) A pixels flipped to a uniformly
+        drawn other class / to the class of the nearest other-class spectral centroid (centroids from A), drawn
+        exactly as the 2026-10 data (``legacy_class_noise``, ``class_noise_seed``);
+      boundary_noise_labels: random outward / inward moves of A part boundaries along the local normal until
+        noise_ratio |A| pixels differ from A (``boundary_noise_labels``, ``boundary_seed``);
+      inaccurate_labels (mixed): that boundary noise, then noise_ratio of all its labels flipped, half
+        symmetric, half asymmetric (``stacked_mixed_noise``);
+      noise_type_mask: 0 clean, 1 symmetric, 2 asymmetric, 3 boundary (of the mixed map).
+    Pixels in ``test_mask`` never carry a label; boundary moves only reach ``valid_mask`` pixels.
     """
-    if seed is not None:
-        np.random.seed(seed)
+    from data.weak_label_gen.legacy_class_noise import legacy_class_noise
 
     hsi_data = np.asarray(hsi_data)
     labels = np.asarray(label_matrix)
-    h, w, channels = hsi_data.shape
-    valid_mask = labels != bg_value
-    classes = np.unique(labels[valid_mask])
-    if len(classes) < 2:
-        clean = labels.copy()
-        separate_labels = {
-            "symmetric_noise_labels": clean.copy(),
-            "asymmetric_noise_labels": clean.copy(),
-            "boundary_noise_labels": clean.copy(),
-        }
-        return clean, np.zeros((h, w), dtype=np.uint8), separate_labels
-
-    total_noise = int(np.sum(valid_mask) * noise_ratio)
-    weights = np.asarray(noise_weights, dtype=float)
-    weights = weights / weights.sum()
-    target_sym = int(total_noise * weights[0])
-    target_asym = int(total_noise * weights[1])
-    target_bound = total_noise - target_sym - target_asym
-
-    noisy = labels.copy()
-    noise_mask = np.zeros((h, w), dtype=np.uint8)
-    boundary_only = labels.copy()
-    symmetric_only = labels.copy()
-    asymmetric_only = labels.copy()
-
-    if target_bound > 0:
-        boundary_labels, boundary_mask = _generate_boundary_noise(
-            labels,
-            target_bound,
-            max_shift=max_shift,
-            smooth_sigma=smooth_sigma,
-            adaptive_shift_ratio=adaptive_shift_ratio,
-            bg_value=bg_value,
-            show_progress=show_progress,
+    annotated = np.asarray(annotated_mask, dtype=bool)
+    if hsi_data.ndim != 3 or hsi_data.shape[:2] != labels.shape or annotated.shape != labels.shape:
+        raise ValueError(
+            f"Shape mismatch: hsi {hsi_data.shape}, labels {labels.shape}, annotated {annotated.shape}."
         )
-        noisy[boundary_mask] = boundary_labels[boundary_mask]
-        boundary_only[boundary_mask] = boundary_labels[boundary_mask]
-        noise_mask[boundary_mask] = 3
-
-        shortfall = target_bound - int(np.sum(boundary_mask))
-        if shortfall > 0 and weights[0] + weights[1] > 0:
-            target_sym += int(shortfall * weights[0] / (weights[0] + weights[1]))
-            target_asym = total_noise - int(np.sum(boundary_mask)) - target_sym
-
-    available = np.flatnonzero(valid_mask & (noise_mask == 0))
-    np.random.shuffle(available)
-    if target_sym + target_asym > len(available):
-        target_sym = min(target_sym, len(available))
-        target_asym = len(available) - target_sym
-
-    sym_indices = available[:target_sym]
-    asym_indices = available[target_sym:target_sym + target_asym]
-    flat_noisy = noisy.ravel()
-    flat_labels = labels.ravel()
-    flat_symmetric = symmetric_only.ravel()
-    flat_asymmetric = asymmetric_only.ravel()
-
-    sym_values = _symmetric_noise_values(flat_labels, sym_indices, classes)
-    flat_noisy[sym_indices] = sym_values
-    flat_symmetric[sym_indices] = sym_values
-    noise_mask.ravel()[sym_indices] = 1
-
-    asym_values = _asymmetric_noise_values(
-        flat_labels,
-        hsi_data.reshape(-1, channels),
-        asym_indices,
-        classes,
-        chunk_size=asym_chunk_size,
+    if not 0 <= float(noise_ratio) <= 1:
+        raise ValueError(f"noise_ratio must be between 0 and 1, got {noise_ratio}.")
+    test = np.zeros(labels.shape, bool) if test_mask is None else np.asarray(test_mask, dtype=bool)
+    valid = np.ones(labels.shape, bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    if np.any(annotated & test):
+        raise ValueError("The annotated set overlaps the test pixels.")
+    annotated_labels = np.where(annotated, labels, bg_value)
+    symmetric, asymmetric = legacy_class_noise(
+        hsi_data,
+        annotated_labels,
+        class_noise_seed,
+        noise_ratio=noise_ratio,
+        bg_value=bg_value,
+        asym_chunk_size=asym_chunk_size,
         n_jobs=n_jobs,
         show_progress=show_progress,
     )
-    flat_noisy[asym_indices] = asym_values
-    flat_asymmetric[asym_indices] = asym_values
-    noise_mask.ravel()[asym_indices] = 2
-
-    separate_labels = {
-        "symmetric_noise_labels": symmetric_only,
-        "asymmetric_noise_labels": asymmetric_only,
-        "boundary_noise_labels": boundary_only,
-    }
-    return noisy, noise_mask, separate_labels
-
-
-def _generate_boundary_noise(
-    labels,
-    target_count,
-    max_shift,
-    smooth_sigma,
-    adaptive_shift_ratio,
-    bg_value,
-    show_progress=True,
-):
-    target_labels = labels.copy()
-    empty_mask = np.zeros(labels.shape, dtype=bool)
-    if target_count <= 0 or max_shift <= 0:
-        return target_labels, empty_mask
-
-    boundary_segments = _find_boundary_segments(
-        labels,
-        max_shift,
-        adaptive_shift_ratio,
-        bg_value,
-        show_progress=show_progress,
+    boundary, boundary_stats = boundary_noise_labels(
+        labels, annotated, test, valid, boundary_seed, rate=noise_ratio, move=boundary_move,
+        smooth_sigma=smooth_sigma, bg_value=bg_value,
     )
-    if not boundary_segments:
-        return target_labels, empty_mask
-
-    remaining = target_count
-    max_rounds = max(1, int(np.ceil(target_count / max(1, len(boundary_segments) * 20))))
-    blocked = np.zeros(labels.shape, dtype=bool)
-
-    # Background boundaries use one direction per class pair to avoid simultaneous
-    # expansion and shrinkage around the same object/background contour.
-    pair_directions = {
-        pair: np.random.choice([-1.0, 1.0])
-        for pair, *_ in boundary_segments
-        if bg_value in pair
+    mixed, noise_type, mixed_stats = stacked_mixed_noise(
+        labels, annotated, boundary, hsi_data.reshape(-1, hsi_data.shape[2]), boundary_seed,
+        rate=noise_ratio, bg_value=bg_value,
+    )
+    maps = {
+        "inaccurate_labels": mixed,
+        "noise_type_mask": noise_type,
+        "symmetric_noise_labels": symmetric,
+        "asymmetric_noise_labels": asymmetric,
+        "boundary_noise_labels": boundary,
     }
-
-    for _ in range(max_rounds):
-        segment_order = np.arange(len(boundary_segments))
-        np.random.shuffle(segment_order)
-
-        added_this_round = 0
-        for index in progress(
-            segment_order,
-            desc=f"Inaccurate boundary round {_ + 1}/{max_rounds}",
-            unit="segment",
-            leave=False,
-            enabled=show_progress,
-        ):
-            pair, y_slice, x_slice, skeleton, radius = boundary_segments[int(index)]
-            patch_labels, changed = _deform_boundary_segment(
-                labels,
-                pair,
-                y_slice,
-                x_slice,
-                skeleton,
-                radius,
-                smooth_sigma,
-                bg_value,
-                pair_directions.get(pair),
-            )
-            labels_crop = labels[y_slice, x_slice]
-            target_crop = target_labels[y_slice, x_slice]
-            blocked_crop = blocked[y_slice, x_slice]
-            changed &= target_crop == labels_crop
-            changed &= ~blocked_crop
-            if not np.any(changed):
-                continue
-
-            # Keep the boundary budget strict; any shortfall is later reassigned
-            # to pixel-level inaccurate noise.
-            if int(np.sum(changed)) > remaining:
-                changed = _smooth_subset(changed, remaining, smooth_sigma)
-            target_crop[changed] = patch_labels[changed]
-            changed_count = int(np.sum(changed))
-            remaining -= changed_count
-            added_this_round += changed_count
-            blocked_crop |= binary_dilation(changed, structure=CONNECTIVITY_8, iterations=max(1, int(radius)))
-            if remaining <= 0:
-                return target_labels, target_labels != labels
-
-        if added_this_round == 0:
-            break
-
-    return target_labels, target_labels != labels
+    return maps, {"boundary": boundary_stats, "mixed": mixed_stats}
 
 
-def _find_boundary_segments(labels, max_shift, adaptive_shift_ratio, bg_value, show_progress=True):
-    segment_masks = {}
-    component_labels, component_short_sides = _foreground_component_shapes(labels, bg_value)
-    directions = ((0, 1), (1, 0), (1, 1), (1, -1))
-    for dy, dx in progress(directions, desc="Inaccurate boundary scan", unit="dir", enabled=show_progress):
-        src_y, dst_y = _slice_pair(labels.shape[0], dy)
-        src_x, dst_x = _slice_pair(labels.shape[1], dx)
-        center = labels[dst_y, dst_x]
-        neighbor = labels[src_y, src_x]
-        different = center != neighbor
-        if not np.any(different):
-            continue
+def boundary_noise_labels(label_matrix, annotated_mask, test_mask, valid_mask, seed, rate=0.40, move=0.5,
+                          smooth_sigma=3.0, bg_value=0):
+    """Boundary noise on A: random outward / inward moves along the local boundary normal.
 
-        for value_a, value_b in np.unique(np.stack([center[different], neighbor[different]], axis=1), axis=0):
-            pair = tuple(sorted((value_a.item(), value_b.item())))
-            if pair not in segment_masks:
-                segment_masks[pair] = np.zeros(labels.shape, dtype=bool)
-            pair_mask = different & (
-                ((center == pair[0]) & (neighbor == pair[1]))
-                | ((center == pair[1]) & (neighbor == pair[0]))
-            )
-            segment_masks[pair][dst_y, dst_x] |= pair_mask
+    Works on the A map (clean labels on A, ``bg_value`` elsewhere) with the boundary geometry
+    (``_prepare_boundary_geometry``) and the smooth random field (``_width_scaled_field``, numpy's global
+    generator seeded with ``seed``). Each crack is driven by one A part (8-connected piece of one class;
+    part vs background: the part; between two parts: the higher label). Per part, the field's first
+    component at the part's edge pixels loses its least-squares fit a + b y + c x (whole-part swelling,
+    shrinking or shift) and is standardised over the part: z. The driving part's boundary moves by
+    d = move x local width x clip(z, -1, 1) along the normal (local width = 2 min(own, across half-width) - 1;
+    d > 0 grows, d < 0 recedes), so a part grows in some stretches and recedes in others. A pixel takes the
+    label across when the whole pixel lies in the moved band (dist + 0.5 < |d|) and its neighbour one step
+    towards its boundary pixel changed too. With move = 0.5 no part loses its centre line, and 1-2 px wide
+    parts do not change. Parts change in random order (``seed``) until a share ``rate`` of |A| pixels
+    differs from A (added and removed pixels both count, after the test mask); the last part's move is
+    scaled down by bisection. Moves only reach ``valid_mask`` pixels; ``test_mask`` pixels are set to
+    ``bg_value`` afterwards. Returns the label map and stats.
+    """
+    from skimage.measure import label as sk_label
 
-    segments = []
-    for pair, mask in progress(
-        segment_masks.items(),
-        desc="Inaccurate boundary components",
-        total=len(segment_masks),
-        unit="pair",
-        enabled=show_progress,
-    ):
-        components, count = connected_components(mask, structure=CONNECTIVITY_8)
-        slices = find_objects(components)
-        for component_id, obj in enumerate(slices, start=1):
-            if obj is None:
-                continue
-            radius_y, radius_x = _pad_slices(obj[0], obj[1], labels.shape, padding=1)
-            radius_crop = components[radius_y, radius_x] == component_id
-            if not np.any(radius_crop):
-                continue
-            radius = _segment_radius(
-                labels,
-                pair,
-                radius_crop,
-                radius_y,
-                radius_x,
-                component_labels,
-                component_short_sides,
-                max_shift,
-                adaptive_shift_ratio,
-                bg_value,
-            )
-            skeleton_y, skeleton_x = _pad_slices(obj[0], obj[1], labels.shape, padding=radius)
-            skeleton_crop = components[skeleton_y, skeleton_x] == component_id
-            segments.append((pair, skeleton_y, skeleton_x, skeleton_crop, radius))
-    return segments
+    labels = np.asarray(label_matrix)
+    annotated = np.asarray(annotated_mask, dtype=bool)
+    h, w = labels.shape
+    amap = np.where(annotated, labels, bg_value)
+    flat_amap = amap.reshape(-1)
+    test_flat = np.asarray(test_mask, dtype=bool).reshape(-1)
+    valid_flat = np.asarray(valid_mask, dtype=bool).reshape(-1)
+    n_a = int(np.count_nonzero(annotated))
+    g = _prepare_boundary_geometry(amap, bg_value=bg_value) if n_a else None
+    if g is None or rate <= 0:
+        out = amap.copy()
+        out.reshape(-1)[test_flat] = bg_value
+        return out, {"changed": float(np.count_nonzero(out != amap) / max(n_a, 1)), "parts_moved": 0.0, "amplitude": 0.0}
+    np.random.seed(seed)
+    field = _width_scaled_field(labels.shape, g["edge_pixels"], g["wobble_width"], smooth_sigma)[0].reshape(-1)
+    across, across_index, dist = g["across"].reshape(-1), g["across_index"].reshape(-1), g["dist"].reshape(-1)
+    width = (2.0 * np.minimum(g["hw_own"], g["hw_across"]) - 1.0).reshape(-1)
+    idx = np.flatnonzero((dist + 0.5 < move * width) & (across != flat_amap) & ~g["small_hole"].reshape(-1)
+                         & valid_flat & valid_flat[across_index])
+    edge = g["edge"].reshape(-1)[idx]
+    del g
+    new = across[idx]
+    up = new > flat_amap[idx]  # the part across drives the crack: the pixel changes when that part grows
+    drv = np.where(up, across_index[idx], edge)  # the driving part's edge pixel at the crack
+    comp = sk_label(np.where(amap == bg_value, 0, amap), connectivity=2).reshape(-1)
+    unit = comp[drv]
+    n_c = int(comp.max()) + 1
+    e = np.unique(drv)  # per part: field at its driving edge pixels minus a + b y + c x, standardised
+    c = comp[e]
+    cnt = np.maximum(np.bincount(c, minlength=n_c), 1).astype(np.float64)
+    ey, ex = np.divmod(e, w)
+    yc, xc = ey - (np.bincount(c, ey, n_c) / cnt)[c], ex - (np.bincount(c, ex, n_c) / cnt)[c]
+    s = field[e].astype(np.float64)
+    r = s - (np.bincount(c, s, n_c) / cnt)[c]
+    gram = np.stack([np.bincount(c, yc * yc, n_c), np.bincount(c, yc * xc, n_c),
+                     np.bincount(c, yc * xc, n_c), np.bincount(c, xc * xc, n_c)], 1).reshape(-1, 2, 2)
+    rhs = np.stack([np.bincount(c, yc * r, n_c), np.bincount(c, xc * r, n_c)], 1)[..., None]
+    beta = (np.linalg.pinv(gram, rcond=1e-6) @ rhs)[..., 0]  # pinv: lines and single pixels
+    r = r - beta[c, 0] * yc - beta[c, 1] * xc
+    sd = np.sqrt(np.bincount(c, r * r, n_c) / cnt)[c]
+    z = np.zeros(h * w)
+    z[e] = np.where(sd > 1e-6, r / np.maximum(sd, 1e-12), 0.0)
+    shift = move * width[idx] * np.clip(z[drv], -1.0, 1.0)
+    shift = np.where(up, shift, -shift)  # > 0: the boundary moves across the pixel
+    reach = dist[idx] + 0.5  # the whole pixel must lie in the moved band
+    py, px = np.divmod(idx, w)
+    dy, dx = edge // w - py, edge % w - px
+    step = np.maximum(np.maximum(np.abs(dy), np.abs(dx)), 1)
+    parent = (py + np.rint(dy / step).astype(np.int64)) * w + px + np.rint(dx / step).astype(np.int64)
+    root = (dy == 0) & (dx == 0)  # the edge pixels themselves
+    pos = np.full(h * w, -1, np.int64)
+    pos[idx] = np.arange(len(idx))
+    ppos = pos[parent]
+    del pos
+
+    def draw(scale):  # move scale, scalar or one per candidate pixel (0 = no move, 1 = full)
+        hit = reach < scale * shift
+        flip = hit & root
+        for _ in range(4096):  # continuous sweep outward from the boundary
+            nxt = hit & (root | np.where(ppos >= 0, flip[np.maximum(ppos, 0)], False))
+            if np.array_equal(nxt, flip):
+                break
+            flip = nxt
+        out = flat_amap.copy()
+        out[idx[flip]] = new[flip]
+        out[test_flat] = bg_value
+        return out
+
+    def changed(out):
+        return np.count_nonzero(out != flat_amap) / n_a
+
+    full = draw(1.0)
+    units = np.unique(comp[flat_amap != bg_value])
+    cnt_u = np.bincount(unit[full[idx] != flat_amap[idx]], minlength=n_c)
+    order = np.random.default_rng(seed).permutation(units)
+    j = int(np.searchsorted(np.cumsum(cnt_u[order]), rate * n_a))
+    amp, moved_share = 1.0, 1.0
+    if j < len(order):  # else the budget is out of reach: every part changes
+        selected = np.zeros(n_c, bool)
+        selected[order[:j]] = True
+        base, last = np.where(selected[unit], 1.0, 0.0), unit == order[j]
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if changed(draw(np.where(last, mid, base))) < rate else (lo, mid)
+        amp = np.where(last, hi, base)
+        moved_share = (j + 1) / len(units)
+    out = draw(amp)
+    stats = {"changed": float(changed(out)), "parts_moved": float(moved_share), "amplitude": float(np.max(amp))}
+    return out.reshape(h, w), stats
 
 
-def _foreground_component_shapes(labels, bg_value):
-    component_labels = {}
-    component_short_sides = {}
-    for cls in np.unique(labels):
-        if cls == bg_value:
-            continue
-        components, _ = connected_components(labels == cls, structure=CONNECTIVITY_8)
-        slices = find_objects(components)
-        component_labels[cls.item()] = components
-        component_short_sides[cls.item()] = {
-            idx: min(obj[0].stop - obj[0].start, obj[1].stop - obj[1].start)
-            for idx, obj in enumerate(slices, start=1)
-            if obj is not None
-        }
-    return component_labels, component_short_sides
+def stacked_mixed_noise(label_matrix, annotated_mask, boundary_labels, flat_hsi, seed, rate=0.40, bg_value=0):
+    """Mixed noise: the boundary noise ``boundary_labels``, then class noise on top.
+
+    A share ``rate`` of all labels of the boundary map (A labels and labels the boundary added or
+    changed alike) is flipped (``default_rng([seed, 12])``), half symmetric (a uniformly drawn other
+    class), half asymmetric (the class of the nearest other-class centroid of the pixel's spectrum in
+    ``flat_hsi``, centroids from the clean labels of A), away from the label the pixel carries.
+    Returns the label map, the noise-type map (0 clean, 1 symmetric, 2 asymmetric, 3 boundary only; a
+    boundary pixel flipped again counts as 1 / 2) and stats.
+    """
+    labels = np.asarray(label_matrix)
+    annotated = np.asarray(annotated_mask, dtype=bool)
+    shape = labels.shape
+    amap = np.where(annotated, labels, bg_value).reshape(-1)
+    out = np.asarray(boundary_labels).reshape(-1).copy()
+    kind = np.where(out != amap, 3, 0).astype(np.uint8)
+    classes = np.unique(amap[amap != bg_value])
+    if len(classes) < 2:
+        return out.reshape(shape), kind.reshape(shape), {"class_flipped": 0.0}
+    carried = out.copy()
+    labelled = np.flatnonzero(out != bg_value)
+    rng = np.random.default_rng([int(seed), 12])
+    flip = rng.permutation(labelled)[:int(round(rate * len(labelled)))]
+    sym_idx, asym_idx = flip[:len(flip) // 2], flip[len(flip) // 2:]
+    for cls in classes:  # symmetric
+        k = sym_idx[carried[sym_idx] == cls]
+        out[k] = rng.choice(classes[classes != cls], len(k))
+    centroids = np.stack([flat_hsi[np.flatnonzero(amap == cls)].astype(np.float64).mean(0) for cls in classes])
+    for start in range(0, len(asym_idx), 20000):  # asymmetric
+        k = asym_idx[start:start + 20000]
+        d = ((flat_hsi[k].astype(np.float64)[:, None, :] - centroids[None]) ** 2).sum(-1)
+        d[np.arange(len(k)), np.searchsorted(classes, carried[k])] = np.inf
+        out[k] = classes[d.argmin(1)]
+    kind[sym_idx], kind[asym_idx] = 1, 2
+    n_a = max(int(annotated.sum()), 1)
+    stats = {
+        "changed": float(np.count_nonzero(out != amap) / n_a),
+        "boundary_changed": float(np.count_nonzero(carried != amap) / n_a),
+        "class_flipped": float(len(flip) / max(len(labelled), 1)),
+    }
+    return out.reshape(shape), kind.reshape(shape), stats
 
 
-def _segment_radius(
-    labels,
-    pair,
-    boundary_component,
-    y_slice,
-    x_slice,
-    component_labels,
-    component_short_sides,
-    max_shift,
-    adaptive_shift_ratio,
-    bg_value,
-):
-    labels_crop = labels[y_slice, x_slice]
-    touching = binary_dilation(boundary_component, structure=CONNECTIVITY_8, iterations=1)
-    foreground_sides = []
-    for value in pair:
-        if value == bg_value or value not in component_labels:
-            continue
-        component_ids = component_labels[value][y_slice, x_slice]
-        touched_ids = np.unique(component_ids[touching & (labels_crop == value)])
-        touched_ids = touched_ids[touched_ids > 0]
-        foreground_sides.extend(
-            component_short_sides[value][component_id]
-            for component_id in touched_ids
-            if component_id in component_short_sides[value]
+def _upsample_2d(coarse, target_shape):
+    """Bilinearly upsample a 2D array ``coarse`` to ``target_shape``."""
+    ch, cw = coarse.shape
+    h, w = target_shape
+    if (ch, cw) == (h, w):
+        return coarse.astype(np.float32, copy=False)
+    ys = np.linspace(0.0, ch - 1.0, h, dtype=np.float32)
+    xs = np.linspace(0.0, cw - 1.0, w, dtype=np.float32)
+    y0 = np.floor(ys).astype(np.intp)
+    x0 = np.floor(xs).astype(np.intp)
+    y1 = np.minimum(y0 + 1, ch - 1)
+    x1 = np.minimum(x0 + 1, cw - 1)
+    wy = (ys - y0)[:, None]
+    wx = (xs - x0)[None, :]
+    interp_y = coarse[y0] * (1.0 - wy) + coarse[y1] * wy
+    return (interp_y[:, x0] * (1.0 - wx) + interp_y[:, x1] * wx).astype(np.float32, copy=False)
+
+
+def _smooth_noise_2d(shape, sigma):
+    """Zero-mean, unit-std 2D Gaussian-smoothed random field of exact ``shape``."""
+    h, w = shape
+    sigma = max(float(sigma), 0.5)
+    if sigma <= 8.0:
+        layer = gaussian_filter(
+            np.random.standard_normal(shape).astype(np.float32),
+            sigma=sigma,
         )
-    if not foreground_sides:
-        return 1
-    min_side = min(foreground_sides)
-    adaptive_limit = max(1, int(np.ceil(min_side * adaptive_shift_ratio)))
-    half_side_limit = max(1, int(np.floor((min_side - 1) / 2)))
-    return int(min(max(1, int(max_shift)), adaptive_limit, half_side_limit))
+        layer = layer - float(layer.mean())
+        std = max(float(layer.std()), 1e-6)
+        return (layer / std).astype(np.float32, copy=False)
 
-
-def _deform_boundary_segment(
-    labels,
-    pair,
-    y_slice,
-    x_slice,
-    skeleton,
-    radius,
-    smooth_sigma,
-    bg_value,
-    forced_direction=None,
-):
-    side_a, side_b = pair
-    labels_crop = labels[y_slice, x_slice]
-
-    # Anchor the displacement on one side of the boundary, then let nearby pixels
-    # inherit the nearest boundary anchor's movement direction and magnitude.
-    boundary_seed = skeleton & (labels_crop == side_a)
-    if not np.any(boundary_seed):
-        boundary_seed = skeleton
-    distance_to_seed, displacement = _smooth_boundary_displacement(boundary_seed, radius, smooth_sigma)
-    if forced_direction is not None:
-        displacement = float(forced_direction) * np.abs(displacement)
-
-    threshold = max(0.5, float(radius) * 0.15)
-    grow_a = (displacement > threshold) & (labels_crop == side_b) & (distance_to_seed <= displacement)
-    grow_b = (displacement < -threshold) & (labels_crop == side_a) & (distance_to_seed <= -displacement)
-    changed_crop = grow_a | grow_b
-
-    # Non-background boundaries may bend both ways, but not at immediately
-    # adjacent anchors; transition zones stay unchanged to avoid double edges.
-    if forced_direction is None:
-        changed_crop &= ~_boundary_direction_transition_zone(boundary_seed, displacement, radius, threshold)
-    if not np.any(changed_crop):
-        return labels_crop.copy(), changed_crop
-
-    proposed_crop = labels_crop.copy()
-    proposed_crop[grow_a] = side_a
-    proposed_crop[grow_b] = side_b
-    return proposed_crop, changed_crop
-
-
-def _smooth_boundary_displacement(skeleton, radius, smooth_sigma):
-    # Smooth random values on boundary anchors, then propagate each anchor's
-    # displacement to its nearest surrounding pixels.
-    displacement = np.random.uniform(-1.0, 1.0, size=skeleton.shape)
-    if smooth_sigma > 0:
-        sigma = min(float(smooth_sigma), max(skeleton.shape) / 4.0)
-        displacement = gaussian_filter(displacement, sigma=sigma, mode="nearest")
-
-    boundary_values = displacement[skeleton]
-    if boundary_values.size == 0:
-        return np.zeros(skeleton.shape, dtype=float)
-
-    displacement -= float(np.median(boundary_values))
-    scale = float(np.max(np.abs(displacement[skeleton])))
-    if scale <= 1e-8:
-        return np.full(skeleton.shape, np.inf), np.zeros(skeleton.shape, dtype=float)
-
-    distance_to_seed, nearest = distance_transform_edt(~skeleton, return_indices=True)
-    boundary_displacement = displacement[nearest[0], nearest[1]]
-    return distance_to_seed, boundary_displacement / scale * max(1, int(radius))
-
-
-def _boundary_direction_transition_zone(boundary_seed, displacement, radius, threshold):
-    positive_seed = boundary_seed & (displacement > threshold)
-    negative_seed = boundary_seed & (displacement < -threshold)
-    if not np.any(positive_seed) or not np.any(negative_seed):
-        return np.zeros(boundary_seed.shape, dtype=bool)
-
-    transition_seed = (
-        binary_dilation(positive_seed, structure=CONNECTIVITY_8, iterations=1)
-        & binary_dilation(negative_seed, structure=CONNECTIVITY_8, iterations=1)
+    ds = max(1, int(np.floor(sigma / 4.0)))
+    ch = max(4, (h + ds - 1) // ds + 1)
+    cw = max(4, (w + ds - 1) // ds + 1)
+    coarse = gaussian_filter(
+        np.random.standard_normal((ch, cw)).astype(np.float32),
+        sigma=sigma / ds,
     )
-    if not np.any(transition_seed):
-        return np.zeros(boundary_seed.shape, dtype=bool)
-
-    transition_radius = max(1, min(3, int(radius)))
-    return distance_transform_edt(~transition_seed) <= transition_radius
-
-
-def _pad_slices(y_slice, x_slice, shape, padding):
-    padding = int(padding)
-    return (
-        slice(max(0, y_slice.start - padding), min(shape[0], y_slice.stop + padding)),
-        slice(max(0, x_slice.start - padding), min(shape[1], x_slice.stop + padding)),
-    )
+    coarse = coarse - float(coarse.mean())
+    std = max(float(coarse.std()), 1e-6)
+    coarse = coarse / std
+    return _upsample_2d(coarse, shape)
 
 
-def _smooth_subset(component, target_count, smooth_sigma):
-    selected = np.zeros_like(component, dtype=bool)
-    coords = np.argwhere(component)
-    if target_count <= 0 or len(coords) == 0:
-        return selected
-    if len(coords) <= target_count:
-        selected[component] = True
-        return selected
-
-    activation = np.random.random(component.shape)
-    if smooth_sigma > 0:
-        activation = gaussian_filter(activation, sigma=float(smooth_sigma), mode="nearest")
-
-    values = activation[component]
-    order = np.argsort(-values, kind="stable")
-    chosen = coords[order[:target_count]]
-    selected[chosen[:, 0], chosen[:, 1]] = True
-    return selected
+def _small_interior_hole_mask(outside_mask):
+    """Return a boolean mask of true interior holes smaller than ``SMALL_HOLE_AREA``."""
+    holes, count = connected_components(outside_mask)
+    if count <= 0:
+        return np.zeros(outside_mask.shape, dtype=bool)
+    sizes = np.bincount(holes.ravel(), minlength=count + 1)
+    is_small_hole = sizes < SMALL_HOLE_AREA
+    is_small_hole[0] = False
+    for border in (holes[0, :], holes[-1, :], holes[:, 0], holes[:, -1]):
+        is_small_hole[border] = False
+    if not np.any(is_small_hole):
+        return np.zeros(outside_mask.shape, dtype=bool)
+    return is_small_hole[holes]
 
 
-def _slice_pair(size, offset):
-    if offset < 0:
-        return slice(0, size + offset), slice(-offset, size)
-    if offset > 0:
-        return slice(offset, size), slice(0, size - offset)
-    return slice(0, size), slice(0, size)
+def _edge_pixels(labels):
+    """Pixels with a 4-neighbour of another label, and the offset to one such neighbour."""
+    h, w = labels.shape
+    off_y = np.zeros((h, w), dtype=np.int8)
+    off_x = np.zeros((h, w), dtype=np.int8)
+    is_edge = np.zeros((h, w), dtype=bool)
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        here = (slice(max(-dy, 0), h - max(dy, 0)), slice(max(-dx, 0), w - max(dx, 0)))
+        there = (slice(max(dy, 0), h - max(-dy, 0)), slice(max(dx, 0), w - max(-dx, 0)))
+        new = (labels[here] != labels[there]) & ~is_edge[here]
+        is_edge[here] |= new
+        off_y[here][new] = dy
+        off_x[here][new] = dx
+    return is_edge, off_y, off_x
+
+
+def _local_halfwidth(labels, d0, bg_value=0, max_hw=128.0):
+    """Local half-width of every labelled region: the radius of the largest disk
+    inside the region that covers the pixel (local thickness / 2), from ``d0``,
+    the distance to the nearest edge pixel.  Radii grow geometrically (x1.4);
+    background gets ``inf``.  A final 3-step max-propagation within each class
+    gives one- to three-pixel staircase jags the width of the part they belong to."""
+    h, w = labels.shape
+    fg = labels != bg_value
+    hw = np.where(fg, 1.0, np.inf).astype(np.float32)
+    max_r = min(float(d0[fg].max()), float(max_hw)) if np.any(fg) else 0.0
+    radii = []
+    r = 1.0
+    while r <= max_r:
+        radii.append(r)
+        r = max(r + 1.0, float(np.floor(r * 1.4)))
+
+    def cover(radius):
+        centres = fg & (d0 >= radius)
+        return (distance_transform_edt(~centres) <= radius) & fg if np.any(centres) else None
+
+    if radii:
+        with ThreadPoolExecutor(max_workers=min(len(radii), os.cpu_count() or 1)) as pool:
+            for radius, mask in zip(radii, pool.map(cover, radii)):
+                if mask is not None:
+                    hw[mask] = radius + 1.0
+    for _ in range(3):
+        nxt = hw.copy()
+        for a, b in (((slice(None, -1), slice(None)), (slice(1, None), slice(None))),
+                     ((slice(None), slice(None, -1)), (slice(None), slice(1, None)))):
+            same = fg[a] & (labels[a] == labels[b])
+            nxt[a] = np.where(same, np.maximum(nxt[a], hw[b]), nxt[a])
+            nxt[b] = np.where(same, np.maximum(nxt[b], hw[a]), nxt[b])
+        hw = nxt
+    return hw
+
+
+def _estimate_local_halfwidth(labels, bg_value=0, max_hw=128.0):
+    """Distance to the nearest edge pixel (+1) and local half-width (see ``_local_halfwidth``)."""
+    is_edge, _, _ = _edge_pixels(labels)
+    d0 = distance_transform_edt(~is_edge).astype(np.float32) if np.any(is_edge) else np.full(labels.shape, float(max(labels.shape)), np.float32)
+    return d0 + 1.0, _local_halfwidth(labels, d0, bg_value=bg_value, max_hw=max_hw)
+
+
+def _interior_halfwidth(labels, halfwidth, bg_value=0):
+    """Half-width of the object interior next to each pixel, for the wobble
+    scale at a boundary point (the narrower of its two regions).
+
+    The local half-width ``halfwidth`` drops at corners and staircase jags of
+    a wide object (the inscribed disks do not reach them).  Here a pixel takes
+    the largest half-width ``h`` found in its own region within ``h / 2``
+    (one pass per distinct half-width value), which covers the corner of a rectangle
+    (``0.41 h`` from its inscribed disk) but does not let a wide region lend
+    its width to a narrow part further away.  Background stays ``inf``."""
+    fg = labels != bg_value
+    out = np.where(fg, halfwidth, np.inf).astype(np.float32)
+    for h in np.unique(halfwidth[fg & (halfwidth >= 2.0)]):
+        centres = fg & (halfwidth >= h)
+        d, (iy, ix) = distance_transform_edt(~centres, return_indices=True)
+        reach = fg & (d <= 0.5 * h) & (labels[iy, ix] == labels)
+        out[reach] = np.maximum(out[reach], h)
+    return out
+
+
+def _prepare_boundary_geometry(labels, bg_value=0, max_hw=128.0):
+    """Boundary geometry of the label map (independent of the random draw).
+
+    For every pixel: its nearest edge pixel ``edge`` (flat index), the
+    distance ``dist`` to the boundary there (the crack between two pixels of
+    different labels), the boundary's unit normal ``n`` there, pointing into
+    the pixel's side, the label ``across`` the boundary, and
+    the local half-widths of its own region and of the region across.  Small
+    interior holes are filled first, so they neither narrow an object nor act
+    as a boundary.  One EDT with nearest-edge indices plus the half-width
+    radii; no per-class passes."""
+    small_hole = _small_interior_hole_mask(labels == bg_value)
+    filled = labels
+    if np.any(small_hole):
+        iy, ix = distance_transform_edt(small_hole, return_distances=False, return_indices=True)
+        filled = labels.copy()
+        filled[small_hole] = labels[iy[small_hole], ix[small_hole]]
+
+    is_edge, off_y, off_x = _edge_pixels(filled)
+    if not np.any(is_edge):
+        return None
+    d0, (ey, ex) = distance_transform_edt(~is_edge, return_indices=True)
+    halfwidth = _local_halfwidth(filled, d0.astype(np.float32), bg_value=bg_value, max_hw=max_hw)
+    interior = _interior_halfwidth(filled, halfwidth, bg_value=bg_value)
+
+    # Nearest edge pixel e (own side); the boundary point is half a pixel
+    # beyond it, towards its neighbour of another label.
+    ay = ey + off_y[ey, ex]
+    ax = ex + off_x[ey, ex]
+    across = filled[ay, ax]
+    dist = np.hypot(ey + 0.5 * off_y[ey, ex] - np.arange(labels.shape[0])[:, None],
+                    ex + 0.5 * off_x[ey, ex] - np.arange(labels.shape[1])[None, :])
+    # One normal per boundary point, shared by both sides: the crack
+    # direction oriented towards the higher label (a convention; the
+    # displacement field is isotropic), averaged along the boundary so the
+    # pixel staircase of a slanted edge gives the edge's own normal.
+    edge_across = filled[np.clip(np.arange(labels.shape[0])[:, None] + off_y, 0, labels.shape[0] - 1),
+                         np.clip(np.arange(labels.shape[1])[None, :] + off_x, 0, labels.shape[1] - 1)]
+    toward_higher = np.where(filled > edge_across, -1.0, 1.0) * is_edge
+    sy = gaussian_filter((toward_higher * off_y).astype(np.float32), sigma=1.5)
+    sx = gaussian_filter((toward_higher * off_x).astype(np.float32), sigma=1.5)
+    sn = np.maximum(np.hypot(sy, sx), 1e-6)
+    # Unit normal from the boundary into each pixel's own side.
+    side = np.where(filled > across, 1.0, -1.0).astype(np.float32)
+    ny = side * (sy / sn)[ey, ex]
+    nx = side * (sx / sn)[ey, ex]
+    return {
+        "edge": (ey * labels.shape[1] + ex).astype(np.int64),
+        "edge_pixels": np.flatnonzero(is_edge),
+        "across_index": (ay * labels.shape[1] + ax).astype(np.int64),
+        "dist": dist.astype(np.float32),
+        "ny": ny.astype(np.float32),
+        "nx": nx.astype(np.float32),
+        "across": across,
+        "hw_own": halfwidth,
+        "hw_across": halfwidth[ay, ax],
+        "wobble_width": np.minimum(interior, interior[ay, ax]),
+        "small_hole": small_hole,
+    }
+
+
+def _width_scaled_field(shape, points, width, smooth_sigma):
+    """Unit-variance 2D random vector field, evaluated at the flat indices
+    ``points``, whose smoothing scale at each point is
+    ``max(smooth_sigma, width)``.  Fields at octave scales
+    ``smooth_sigma * 2**k`` are drawn once and, per point, the two octaves
+    around its scale are blended with weights ``cos``/``sin`` of the
+    fractional octave (independent fields, so the variance stays one and the
+    field changes continuously with the scale)."""
+    base = max(float(smooth_sigma), 0.5)
+    scale = np.maximum(width.reshape(-1)[points].astype(np.float64), base)
+    octave = np.log2(scale / base)
+    lower = np.floor(octave).astype(np.int64)
+    frac = octave - lower
+    uy = np.zeros(shape, dtype=np.float32)
+    ux = np.zeros(shape, dtype=np.float32)
+    for k in range(int(lower.max()) + 2 if len(points) else 0):
+        weight = np.where(lower == k, np.cos(0.5 * np.pi * frac), 0.0) \
+            + np.where(lower == k - 1, np.sin(0.5 * np.pi * frac), 0.0)
+        fy = _smooth_noise_2d(shape, base * 2.0 ** k)
+        fx = _smooth_noise_2d(shape, base * 2.0 ** k)
+        uy.reshape(-1)[points] += weight * fy.reshape(-1)[points]
+        ux.reshape(-1)[points] += weight * fx.reshape(-1)[points]
+    return uy, ux
 
 
 def _symmetric_noise_values(flat_labels, indices, classes):
@@ -459,10 +500,22 @@ def _asymmetric_noise_values(
     chunk_size=200000,
     n_jobs=1,
     show_progress=True,
+    centroid_mask=None,
 ):
     if len(indices) == 0:
         return flat_labels[indices].copy()
-    centroids = np.asarray([np.mean(flat_hsi[flat_labels == cls], axis=0) for cls in classes])
+    if centroid_mask is not None:
+        centroids = np.asarray([
+            np.mean(
+                flat_hsi[(flat_labels == cls) & centroid_mask]
+                if np.any((flat_labels == cls) & centroid_mask)
+                else flat_hsi[flat_labels == cls],
+                axis=0,
+            )
+            for cls in classes
+        ])
+    else:
+        centroids = np.asarray([np.mean(flat_hsi[flat_labels == cls], axis=0) for cls in classes])
     class_to_idx = {cls: idx for idx, cls in enumerate(classes)}
 
     def solve_chunk(chunk_indices):
@@ -505,50 +558,20 @@ if __name__ == "__main__":
 
     labels = build_demo_label_matrix()
     hsi = build_demo_hsi_cube(labels)
-    noisy, mask, separate_labels = generate_inaccurate_labels(hsi, labels, noise_ratio=0.30, seed=42)
-    boundary_only = separate_labels["boundary_noise_labels"]
-    boundary_only_mask = boundary_only != labels
-
-    print("Noisy labels:", noisy.shape)
-    print("Noise mask values:", np.unique(mask, return_counts=True))
-    print("Changed pixels:", int(np.sum(noisy != labels)))
-
-    def label_boundary(label_map):
-        boundary = np.zeros(label_map.shape, dtype=bool)
-        boundary[:-1, :] |= label_map[:-1, :] != label_map[1:, :]
-        boundary[:, :-1] |= label_map[:, :-1] != label_map[:, 1:]
-        return boundary
-
-    original_boundary = label_boundary(labels)
-    deformed_boundary = label_boundary(boundary_only)
-    boundary_window = binary_dilation(boundary_only_mask, structure=CONNECTIVITY_8, iterations=3)
-    original_boundary_near_noise = original_boundary & boundary_window
-    deformed_boundary_near_noise = deformed_boundary & boundary_window
+    maps, stats = generate_inaccurate_labels(
+        hsi, labels, labels != 0, class_noise_seed=42, boundary_seed=43, noise_ratio=0.30, show_progress=False
+    )
+    print(stats)
 
     label_cmap = ListedColormap(["#111111", "#e41a1c", "#4daf4a", "#377eb8", "#ff7f00"])
     noise_cmap = ListedColormap(["#111111", "#ffd92f", "#00c5ff", "#d627ff"])
-    fig, axes = plt.subplots(1, 5, figsize=(20, 4))
-    axes = axes.ravel()
-
-    axes[0].imshow(labels, cmap=label_cmap, vmin=0, vmax=4, origin="upper")
-    axes[0].set_title("Clean labels")
-    axes[1].imshow(noisy, cmap=label_cmap, vmin=0, vmax=4, origin="upper")
-    axes[1].set_title("Inaccurate labels")
-    axes[2].imshow(mask, cmap=noise_cmap, vmin=0, vmax=3, origin="upper")
-    axes[2].set_title("Noise type mask")
-    axes[3].imshow(labels, cmap=label_cmap, vmin=0, vmax=4, origin="upper", alpha=0.3)
-    y, x = np.where(boundary_only_mask)
-    axes[3].scatter(x, y, s=2, c="#d627ff")
-    axes[3].set_title("Boundary noise")
-    axes[4].imshow(labels, cmap=label_cmap, vmin=0, vmax=4, origin="upper", alpha=0.35)
-    y0, x0 = np.where(original_boundary_near_noise)
-    y1, x1 = np.where(deformed_boundary_near_noise)
-    axes[4].scatter(x0, y0, s=3, c="#ffffff", label="Original boundary")
-    axes[4].scatter(x1, y1, s=2, c="#d627ff", label="Deformed boundary")
-    axes[4].set_title("Boundary before/after")
-    axes[4].legend(loc="upper right", markerscale=3, frameon=False)
-
-    for ax in axes:
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+    panels = [(labels, label_cmap, 4, "Clean labels"), (maps["inaccurate_labels"], label_cmap, 4, "Mixed labels"),
+              (maps["noise_type_mask"], noise_cmap, 3, "Noise type mask"),
+              (maps["boundary_noise_labels"], label_cmap, 4, "Boundary noise only")]
+    for ax, (image, cmap, vmax, title) in zip(axes, panels):
+        ax.imshow(image, cmap=cmap, vmin=0, vmax=vmax)
+        ax.set_title(title)
         ax.set_xticks([])
         ax.set_yticks([])
     fig.tight_layout()

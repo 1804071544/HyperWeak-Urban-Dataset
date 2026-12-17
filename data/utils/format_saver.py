@@ -3,36 +3,22 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from data.utils.progress import progress
+from data.config import DATASET_METADATA_FILENAME, WEAK_METADATA_FILENAME
 
 
-def save_supervision_dataset(
-    output_dir: str | Path,
-    dataset: dict[str, Any],
-    clean_labels: np.ndarray,
-    weak_arrays: dict[str, np.ndarray],
-    supervision_type: str,
-    parameters: dict[str, Any],
-    weak_dir_name: str = "weak_labels",
-) -> None:
-    """
-    Save one generated weak-supervision dataset.
+def save_dataset_base(output_dir: str | Path, dataset: dict[str, Any], clean_labels: np.ndarray) -> None:
+    """Save the image(s), clean labels, label mapping and dataset metadata.
 
-    Output layout:
-        output_dir/images
-        output_dir/clean_labels
-        output_dir/<weak_dir_name>
+    Output layout: ``output_dir/images``, ``output_dir/clean_labels``; weak
+    labels go below ``output_dir/<weak type>`` (``save_weak_label_arrays``).
     """
     output_path = Path(output_dir)
     meta = dataset.get("meta", {})
-    label_mapping = dataset.get("label_mapping")
-
     _save_images(output_path / "images", dataset, meta)
     _save_label_array(
         output_path / "clean_labels",
@@ -41,22 +27,59 @@ def save_supervision_dataset(
         meta,
         overwrite=False,
     )
+    if dataset.get("label_mapping") is not None:
+        _save_json(output_path / "clean_labels" / "label_mapping.json", dataset["label_mapping"])
+    if dataset.get("metadata") is not None:
+        _save_json(output_path / DATASET_METADATA_FILENAME, dataset["metadata"])
 
-    if label_mapping is not None:
-        _save_json(output_path / "clean_labels" / "label_mapping.json", label_mapping)
 
-    weak_dir = output_path / weak_dir_name
+def save_weak_label_arrays(
+    weak_dir: str | Path,
+    dataset: dict[str, Any],
+    weak_arrays: dict[str, np.ndarray],
+) -> None:
+    """Save ``{relative stem: array}`` as ``<weak_dir>/<relative stem>.tif``.
+
+    A stem may contain folders, e.g. ``<name>_splits/<repeat>/<name>`` for
+    rasters drawn per repeat.
+    """
+    meta = dataset.get("meta", {})
     for name, array in weak_arrays.items():
-        _save_label_array(weak_dir, name, array, meta)
+        _save_label_array(Path(weak_dir), name, array, meta)
 
+
+def save_weak_metadata(
+    weak_dir: str | Path,
+    dataset: dict[str, Any],
+    supervision_type: str,
+    parameters: dict[str, Any],
+) -> None:
+    weak_dir = Path(weak_dir)
     metadata = {
-        "dataset": meta.get("dataset_name"),
+        "dataset": dataset.get("meta", {}).get("dataset_name"),
         "supervision_type": supervision_type,
         "parameters": parameters,
         "label_format": "tif",
-        "weak_label_dir": weak_dir_name,
+        "weak_label_dir": weak_dir.name,
     }
-    _save_json(output_path / f"{weak_dir_name}_metadata.json", metadata)
+    _save_json(weak_dir / WEAK_METADATA_FILENAME, metadata)
+
+
+def save_test_labels(output_dir: str | Path, dataset: dict[str, Any], test_labels: np.ndarray) -> None:
+    """Save an official clean test split as ``clean_labels/Test_Labels.tif``.
+
+    Used by datasets with an official train/test split (Houston2013, Houston2018);
+    ``data/split`` evaluates their test split against this raster.
+    """
+    meta = dict(dataset.get("meta", {}))
+    meta["label_reference_path"] = meta.get("test_labels_path") or _label_reference_path(meta)
+    _save_label_array(
+        Path(output_dir) / "clean_labels",
+        "Test_Labels",
+        np.asarray(test_labels),
+        meta,
+        overwrite=False,
+    )
 
 
 def _save_images(images_dir: Path, dataset: dict[str, Any], meta: dict[str, Any]) -> None:
@@ -64,8 +87,10 @@ def _save_images(images_dir: Path, dataset: dict[str, Any], meta: dict[str, Any]
     for name, array in _image_arrays(dataset).items():
         target_path = images_dir / f"{name}.tif"
         if target_path.exists():
-            print(f"Exists, skipped: {target_path}")
-            continue
+            if _tif_shape(target_path) == _hwc_shape(array):
+                print(f"Exists, skipped: {target_path}")
+                continue
+            print(f"Exists but shape changed, rewriting: {target_path}")
         _save_tif_array(target_path, array, reference_path=image_paths.get(name))
 
 
@@ -93,7 +118,6 @@ def _save_tif_array(
     reference_path: str | Path | None = None,
 ) -> None:
     import rasterio
-    from rasterio.windows import Window
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -112,42 +136,9 @@ def _save_tif_array(
     profile = _tif_profile(reference_path, width, height, count, write_data.dtype)
 
     with rasterio.open(output, "w", **profile) as dst:
-        block_height, block_width = _write_block_shape(height, width)
-        row_count = math.ceil(height / block_height)
-        col_count = math.ceil(width / block_width)
-        total_blocks = count * row_count * col_count
-        block_indices = (
-            (band_idx, row, col)
-            for band_idx in range(count)
-            for row in range(0, height, block_height)
-            for col in range(0, width, block_width)
-        )
-        for band_idx, row, col in progress(
-            block_indices,
-            desc=f"Saving {output.name}",
-            total=total_blocks,
-            unit="block",
-            leave=True,
-        ):
-            window_height = min(block_height, height - row)
-            window_width = min(block_width, width - col)
-            window = Window(col, row, window_width, window_height)
-            dst.write(
-                write_data[
-                    band_idx,
-                    row : row + window_height,
-                    col : col + window_width,
-                ],
-                band_idx + 1,
-                window=window,
-            )
+        dst.write(write_data)
 
     print(f"Saved: {output}")
-
-
-def _write_block_shape(height: int, width: int) -> tuple[int, int]:
-    """Return a moderate write window size for visible progress on large arrays."""
-    return min(512, height), min(512, width)
 
 
 def _tif_profile(
@@ -197,14 +188,17 @@ def _matches_label_reference(
     reference_path: str | Path | None,
     array: np.ndarray,
 ) -> bool:
+    data = np.asarray(array)
+    height, width = data.shape[:2]
+    # The size must match even without a tif reference (e.g. .mat sources).
+    if _tif_shape(target_path)[:2] != (height, width):
+        return False
     reference = Path(reference_path) if reference_path else None
     if reference is None or not reference.exists() or reference.suffix.lower() not in {".tif", ".tiff"}:
         return True
 
     import rasterio
 
-    data = np.asarray(array)
-    height, width = data.shape[:2]
     with rasterio.open(reference) as ref, rasterio.open(target_path) as target:
         return (
             target.width == width
@@ -212,6 +206,18 @@ def _matches_label_reference(
             and target.crs == ref.crs
             and np.allclose(tuple(target.transform), tuple(ref.transform))
         )
+
+
+def _tif_shape(path: Path) -> tuple[int, int, int]:
+    import rasterio
+
+    with rasterio.open(path) as src:
+        return (src.height, src.width, src.count)
+
+
+def _hwc_shape(array: np.ndarray) -> tuple[int, int, int]:
+    data = np.asarray(array)
+    return (data.shape[0], data.shape[1], data.shape[2] if data.ndim == 3 else 1)
 
 
 def _save_json(path: Path, data: dict[str, Any]) -> None:

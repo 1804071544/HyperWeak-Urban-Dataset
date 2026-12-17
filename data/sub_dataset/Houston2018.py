@@ -5,12 +5,16 @@ from __future__ import annotations
 import numpy as np
 import rasterio
 
-from data.utils.path_config import get_dataset_root
+from data.utils.path_config import get_raw_data_dir
 from data.utils._mat_utils import (
     print_dataset_summary,
     validate_image_and_labels,
 )
-from data.utils.label_mapping import get_or_create_label_mapping
+from data.utils.label_mapping import (
+    get_or_create_label_mapping,
+    print_label_mapping,
+    read_dataset_metadata,
+)
 
 
 def load_houston2018_data():
@@ -24,7 +28,7 @@ def load_houston2018_data():
     Returns:
         dict: ``{"image": image, "labels": labels, "label_mapping": label_mapping}``
     """
-    dataset_dir = get_dataset_root() / "Raw_Data" / "Houston2018"
+    dataset_dir = get_raw_data_dir() / "Houston2018"
     image_path = dataset_dir / "Trian_image_0.5m.tif"
     labels_path = dataset_dir / "TrainingGT" / "2018_IEEE_GRSS_DFC_GT_TR.tif"
 
@@ -44,11 +48,14 @@ def load_houston2018_data():
     validate_image_and_labels(image, labels, "Houston2018")
     print_dataset_summary("Houston2018", image, labels)
     label_mapping = get_or_create_label_mapping(labels, dataset_dir, "Houston2018")
+    print_label_mapping(label_mapping)
+    metadata = read_dataset_metadata(dataset_dir)
 
     return {
         "image": image,
         "labels": labels,
         "label_mapping": label_mapping,
+        "metadata": metadata,
         "meta": {
             "dataset_name": "Houston2018",
             "image_format": "tif",

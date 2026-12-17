@@ -16,8 +16,12 @@ import os
 import numpy as np
 import rasterio
 
-from data.utils.path_config import get_dataset_root
-from data.utils.label_mapping import get_or_create_label_mapping
+from data.utils.path_config import get_raw_data_dir
+from data.utils.label_mapping import (
+    get_or_create_label_mapping,
+    print_label_mapping,
+    read_dataset_metadata,
+)
 
 
 def load_chikusei_data():
@@ -40,8 +44,7 @@ def load_chikusei_data():
     """
 
     # 1. 获取根目录并拼接 Chikusei 数据目录
-    root_dir = get_dataset_root()
-    dataset_dir = os.path.join(root_dir, "Raw_Data", "Chikusei")
+    dataset_dir = os.path.join(get_raw_data_dir(), "Chikusei")
 
     # 2. 定义数据和标签路径
     image_path = os.path.join(
@@ -111,12 +114,22 @@ def load_chikusei_data():
     print(f"Image Shape:  {image.shape}")
     print(f"Label Shape:  {labels.shape}")
 
+    unique_classes = np.unique(labels)
+    print("\nFound Classes:")
+    for cls in unique_classes:
+        pixel_count = np.sum(labels == cls)
+        label_type = "(Background / Unlabeled)" if cls == 0 else ""
+        print(f"  Class {int(cls)} {label_type}: Pixels = {pixel_count}")
+
     label_mapping = get_or_create_label_mapping(labels, dataset_dir, "Chikusei")
+    print_label_mapping(label_mapping)
+    metadata = read_dataset_metadata(dataset_dir)
 
     return {
         "image": image,
         "labels": labels,
         "label_mapping": label_mapping,
+        "metadata": metadata,
         "meta": {
             "dataset_name": "Chikusei",
             "image_format": "tif",

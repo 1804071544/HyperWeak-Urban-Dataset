@@ -7,8 +7,12 @@ from __future__ import annotations
 import numpy as np
 import rasterio
 
-from data.utils.path_config import get_dataset_root
-from data.utils.label_mapping import get_or_create_label_mapping
+from data.utils.path_config import get_raw_data_dir
+from data.utils.label_mapping import (
+    get_or_create_label_mapping,
+    print_label_mapping,
+    read_dataset_metadata,
+)
 
 
 def load_washington_dc_data():
@@ -22,7 +26,7 @@ def load_washington_dc_data():
     Returns:
         dict: ``{"image": image, "labels": labels, "label_mapping": label_mapping}``
     """
-    dataset_dir = get_dataset_root() / "Raw_Data" / "Washington_DC"
+    dataset_dir = get_raw_data_dir() / "Washington_DC"
     image_path = dataset_dir / "dc.tif"
     labels_path = dataset_dir / "dc_dctest_label.tif"
 
@@ -48,12 +52,21 @@ def load_washington_dc_data():
     print(f"Image dtype:  {image.dtype}")
     print(f"Label dtype:  {labels.dtype}")
 
+    print("\nFound Classes:")
+    for cls in np.unique(labels):
+        label_type = "(Background / Unlabeled)" if cls == 0 else ""
+        pixel_count = int(np.sum(labels == cls))
+        print(f"  Class {int(cls)} {label_type}: Pixels = {pixel_count}")
+
     label_mapping = get_or_create_label_mapping(labels, dataset_dir, "Washington_DC")
+    print_label_mapping(label_mapping)
+    metadata = read_dataset_metadata(dataset_dir)
 
     return {
         "image": image,
         "labels": labels,
         "label_mapping": label_mapping,
+        "metadata": metadata,
         "meta": {
             "dataset_name": "Washington_DC",
             "image_format": "tif",

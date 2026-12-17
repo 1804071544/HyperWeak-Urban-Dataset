@@ -18,8 +18,12 @@ import numpy as np
 import rasterio
 
 # 按照你的需求导入路径配置函数
-from data.utils.path_config import get_dataset_root
-from data.utils.label_mapping import get_or_create_label_mapping
+from data.utils.path_config import get_raw_data_dir
+from data.utils.label_mapping import (
+    get_or_create_label_mapping,
+    print_label_mapping,
+    read_dataset_metadata,
+)
 
 
 def load_aerorit_data():
@@ -35,8 +39,7 @@ def load_aerorit_data():
             - "label_mapping": Label values, land-cover names, and pixel counts.
     """
     # 1. 获取根目录并拼接目标文件夹路径
-    root_dir = get_dataset_root()
-    dataset_dir = os.path.join(root_dir, "Raw_Data", "AeroRIT")
+    dataset_dir = os.path.join(get_raw_data_dir(), "AeroRIT")
 
     # 2. 定义具体文件路径
     radiance_path = os.path.join(dataset_dir, "image_hsi_radiance.tif")
@@ -114,7 +117,14 @@ def load_aerorit_data():
     print(f"Reflectance Shape: {reflectance_img.shape}")
     print(f"Final Label Shape: {labels_1d.shape}  <-- 已转换为单波段")
 
+    print("\nFound Class Color Map (RGB -> Index):")
+    for rgb, idx in color_map.items():
+        label_type = "(Background)" if idx == 0 else ""
+        print(f"  Class {idx} {label_type}: RGB {rgb} -> Pixels: {np.sum(labels_1d == idx)}")
+
     label_mapping = get_or_create_label_mapping(labels_1d, dataset_dir, "AeroRIT")
+    print_label_mapping(label_mapping)
+    metadata = read_dataset_metadata(dataset_dir)
 
     return {
         "radiance": radiance_img,
@@ -122,6 +132,7 @@ def load_aerorit_data():
         "labels": labels_1d,
         "color_map": color_map,
         "label_mapping": label_mapping,
+        "metadata": metadata,
         "meta": {
             "dataset_name": "AeroRIT",
             "image_format": "tif",

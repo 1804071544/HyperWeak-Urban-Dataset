@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from data.config import DATASET_METADATA_FILENAME
+
 LABEL_MAPPING_FILENAME = "label_mapping.json"
 
 
@@ -69,3 +71,22 @@ def print_label_mapping(label_mapping: dict[str, Any]) -> None:
             f"  Class {entry['label']}: {entry['land_cover']} "
             f"(Pixels = {entry['pixel_count']})"
         )
+
+
+def read_dataset_metadata(
+    dataset_dir: str | Path,
+    *,
+    filename: str = DATASET_METADATA_FILENAME,
+) -> dict[str, Any] | None:
+    """Read optional dataset-level metadata stored beside label_mapping.json."""
+    metadata_path = Path(dataset_dir) / filename
+    if not metadata_path.exists():
+        return None
+
+    with metadata_path.open("r", encoding="utf-8") as file:
+        metadata = json.load(file)
+    if not isinstance(metadata, dict):
+        raise TypeError(f"Expected JSON object in dataset metadata: {metadata_path}")
+
+    print(f"Loaded dataset metadata: {metadata_path}")
+    return metadata

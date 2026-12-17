@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+import numpy as np
+
+from .common import MasterPools, make_master_pool_weak_clean_split
+from data.config import SplitConfig
+
+
+def make_noisy_train_clean_eval_split(
+    weak_label: np.ndarray,
+    clean_label: np.ndarray,
+    config: SplitConfig,
+    *,
+    valid_image_mask: np.ndarray | None = None,
+    master_pools: MasterPools | None = None,
+    fixed_test_label: np.ndarray | None = None,
+    test_valid_image_mask: np.ndarray | None = None,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Intersect noisy labels with the shared master train/val pools."""
+
+    return make_master_pool_weak_clean_split(
+        weak_label,
+        clean_label,
+        config,
+        valid_image_mask=valid_image_mask,
+        master_pools=master_pools,
+        fixed_test_label=fixed_test_label,
+        test_valid_image_mask=test_valid_image_mask,
+    )
