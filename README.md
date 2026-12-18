@@ -108,6 +108,20 @@ Each `<split>.npz` holds the pixel `coords` (row, column) and, except `unlabeled
 
    Without `--dataset-root`, the output root is `data.dataset_root` in [`configs/paths.yaml`](configs/paths.yaml) (or the `HYPERWEAK_DATASET_ROOT` environment variable); without `--raw-root`, the raw data are read from `<output_root>/Raw_Data`. The large scenes (AeroRIT, Chikusei, Houston2018) need several GB of memory.
 
+### Figures
+
+[`data/visualization/visualize_weak_dataset.py`](data/visualization/visualize_weak_dataset.py) draws the figures of a generated root into `data/visualization/results/<dataset>/` (not tracked by git):
+
+```bash
+# scene, weak labels, splits, noise labels, repeat maps and statistics of every dataset
+python -m data.visualization.visualize_weak_dataset --root <output_root> --dataset all
+
+# the example image above: writes data/visualization/results/Pavia_University/fig_weak_labels.png
+python -m data.visualization.visualize_weak_dataset --root <output_root> --dataset Pavia_University --plots weak_labels --zoom 240 96 96 --repeat 0
+```
+
+Without `--zoom`, the weak-label and noise-label figures are drawn for three candidate crops each (`fig_weak_labels_c1..c3.png`, `fig_noise_c1..c3.png`; windows in `crop_candidates.json`). For the non-official datasets, the development / test regions are read from each repeat's `annotation/<repeat>/split_region.tif`. The figures depend only on the generated root, so the same root gives the same figures.
+
 ### Label mapping
 
 Each loader copies `<raw_root>/<dataset>/label_mapping.json` to `clean_labels/label_mapping.json`; without it, a numeric fallback mapping is written.
