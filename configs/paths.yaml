@@ -3,4 +3,4 @@
 # (--dataset-root / --root, --raw-root) and the HYPERWEAK_DATASET_ROOT /
 # HYPERWEAK_RAW_ROOT environment variables override it.
 data:
-  dataset_root: E:\Hyperspectral_Dataset_Raw_Data
+  dataset_root: G:\Hyperspectral_Dataset_Raw_Data

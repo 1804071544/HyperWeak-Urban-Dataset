@@ -21,9 +21,11 @@ Check figures (``--plots check`` = all; written to ``<output>/<dataset>/check/``
 with counts and diagnostics for auditing the data:
 
 overview   RGB composite, clean labels, the repeat's dev/test regions and its
-           test samples. Non-official datasets: the spatial dev/test regions of
-           ``data/split/spatial.py`` (recomputed from the ``dev_region`` record of
-           ``weak_metadata.json`` and checked against its mask hashes).
+           test samples. Non-official datasets: the class-wise block dev/test regions
+           of ``annotation/<repeat>/split_region.tif``; for 2026-11 data without it,
+           the spatial regions of ``data/split/spatial.py`` (recomputed from the
+           ``dev_region`` record of ``weak_metadata.json`` and checked against its
+           mask hashes).
            Houston2013/2018: official training labels (dev pool) vs official test
            labels; Houston2018's training crop is placed inside the test scene.
 weak       Every weak label of one repeat next to the clean labels: incomplete
@@ -96,10 +98,12 @@ from matplotlib.colors import BoundaryNorm, ListedColormap  # noqa: E402
 from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
 from data.config import (  # noqa: E402
+    ANNOTATION_DIR,
     DATASET_METADATA_FILENAME,
     DEFAULT_DATASETS,
     OFFICIAL_TEST_SPLITS,
     SPLIT_METADATA_FILENAME,
+    SPLIT_REGION_STEM,
     SplitConfig,
     repeat_dir_name,
     split_index_path,
@@ -369,8 +373,16 @@ class DatasetView:
                 return record
         return None
 
+    def split_region_path(self, rep: Repeat) -> Path:
+        return self.dataset_dir / ANNOTATION_DIR / repeat_dir_name(rep.index, rep.seed) / f"{SPLIT_REGION_STEM}.tif"
+
     def region_map(self, rep: Repeat) -> np.ndarray:
-        """Scene-frame map: 1 dev, 2 test, 3 valid but neither (buffer), 0 outside."""
+        """Scene-frame map: 1 dev, 2 test, 3 buffer, 0 outside / unlabelled.
+
+        Non-official datasets: the repeat's ``annotation/<repeat>/split_region.tif`` if present
+        (December 2026 data), else the tile split of ``data/split/spatial.py`` recomputed from the
+        ``dev_region`` record (2026-11 data).
+        """
         key = ("region", rep.index)
         if key in self._cache:
             return self._cache[key]
@@ -378,6 +390,14 @@ class DatasetView:
             region = np.zeros(self.scene_shape, dtype=np.uint8)
             region[self.to_scene(self.clean_train) != 0] = DEV
             region[self.test_label_scene != 0] = TEST
+        elif self.split_region_path(rep).is_file():
+            # December 2026 data: the class-wise block split of the repeat as written by
+            # data/generate_weak_labels.py (1 dev, 2 test, 3 test pixel dropped by the buffer,
+            # 0 unlabelled), the same codes as DEV / TEST / OTHER.
+            split = self.to_scene(_read_tif_label(self.split_region_path(rep)))
+            region = np.zeros(self.scene_shape, dtype=np.uint8)
+            for code in (DEV, TEST, OTHER):
+                region[split == code] = code
         else:
             record = self.dev_record
             if record is None:
