@@ -1,18 +1,23 @@
 """Figures of the generated weak-supervision datasets below ``<dataset root>/<dataset>``.
 
 Paper figures (``--plots``, default; ``paper`` = all), drawn at the printed width
-with lettered panels and no suptitle (the caption explains them):
+with lettered panels and no suptitle (the caption explains them). Every weak label
+of a repeat is made from the clean labels of its annotated set A
+(``annotation/<repeat>/annotated_set.tif``), so the weak-label figures compare them
+with the clean labels of A, not with the full ground truth, and outline A:
 
 scene        (a) RGB composite, (b) ground truth (Houston: (c) official training /
              test sets).
 weak_labels  (Without --zoom: three candidate crops, fig_*_c1..c3.png, coordinates
              in crop_candidates.json; pick one and pass it with --zoom.)
-             One crop with every kind of weak label: incomplete 1% and 10%, mixed
-             inaccurate labels and their noise types, points and scribbles.
+             One crop with the clean labels of A and every kind of weak label:
+             incomplete 1% and 10%, mixed inaccurate labels and their noise types,
+             points and scribbles; A's boundary drawn on every label panel.
 splits       Training / validation / unlabeled / test samples of each --weak-label,
              with the development / test border dashed.
-noise_labels One crop with the clean labels and each noise type (symmetric,
-             asymmetric, boundary, mixed), and their clean -> noisy transitions.
+noise_labels One crop with the clean labels of A and each noise type (symmetric,
+             asymmetric, boundary, mixed) with A's boundary, and their A -> noisy
+             transitions.
 repeat_maps  Development / test regions of every repeat (Houston: the point
              labels' training / validation samples, as the split is fixed).
 statistics   Training labels per class and setting (mean over repeats).
@@ -28,18 +33,20 @@ overview   RGB composite, clean labels, the repeat's dev/test regions and its
            mask hashes).
            Houston2013/2018: official training labels (dev pool) vs official test
            labels; Houston2018's training crop is placed inside the test scene.
-weak       Every weak label of one repeat next to the clean labels: incomplete
-           rates, mixed and single-type noisy labels, scribbles and points.
+weak       Every weak label of one repeat next to the clean labels of A: incomplete
+           rates, mixed and single-type noisy labels (noise rate vs A, as the
+           generator counts it), scribbles and points.
 split      One weak label and repeat: where the train / val / test (and
            unlabeled_train) samples lie, plus per-class counts.
 repeats    One weak label across repeats: dev/test regions with train/val samples
            per repeat, how often each pixel is in the dev region, per-class
            train/val counts per repeat and the overlap of train sets.
-zoom       Full-resolution crop: RGB, clean labels, regions, every weak label and
-           the split samples of the chosen weak label (``--zoom ROW COL SIZE`` in
-           test-scene pixels; default: the window holding most of its samples).
-noise      Noisy labels of one repeat: clean->noisy transition matrices inside the
-           dev region and the noise-type map.
+zoom       Full-resolution crop: RGB, clean labels of A, regions, every weak label
+           (with A's boundary) and the split samples of the chosen weak label
+           (``--zoom ROW COL SIZE`` in test-scene pixels; default: the window
+           holding most of its samples).
+noise      Noisy labels of one repeat: A -> noisy transition matrices (bg = outside
+           A) and the noise-type map.
 coverage   All weak labels x classes: the smallest train and val count over the
            repeats (0 = a repeat misses that class), read from split_metadata.json.
 
@@ -98,6 +105,7 @@ from matplotlib.colors import BoundaryNorm, ListedColormap  # noqa: E402
 from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
 from data.config import (  # noqa: E402
+    ANNOTATED_SET_STEM,
     ANNOTATION_DIR,
     DATASET_METADATA_FILENAME,
     DEFAULT_DATASETS,
@@ -373,8 +381,40 @@ class DatasetView:
                 return record
         return None
 
+    def annotation_dir(self, rep: Repeat) -> Path:
+        return self.dataset_dir / ANNOTATION_DIR / repeat_dir_name(rep.index, rep.seed)
+
     def split_region_path(self, rep: Repeat) -> Path:
-        return self.dataset_dir / ANNOTATION_DIR / repeat_dir_name(rep.index, rep.seed) / f"{SPLIT_REGION_STEM}.tif"
+        return self.annotation_dir(rep) / f"{SPLIT_REGION_STEM}.tif"
+
+    def annotated_set(self, rep: Repeat) -> np.ndarray:
+        """Scene-frame mask of the repeat's annotated set A.
+
+        Read from ``annotation/<repeat>/annotated_set.tif``; data without it (2026-11) fall back to
+        the labelled dev pixels (official datasets: every training label).
+        """
+        key = ("annotated", rep.index)
+        if key not in self._cache:
+            path = self.annotation_dir(rep) / f"{ANNOTATED_SET_STEM}.tif"
+            if path.is_file():
+                mask = self.to_scene(_read_tif_label(path) != 0)
+            else:
+                mask = self.to_scene(self.clean_train) != 0
+                if not self.official:
+                    mask &= self.region_map(rep) == DEV
+            self._cache[key] = mask
+        return self._cache[key]
+
+    def reference_labels(self, rep: Repeat) -> np.ndarray:
+        """Clean labels on A, 0 elsewhere (scene frame).
+
+        The fully supervised reference of the repeat: every weak label is made from it, and the
+        generator measures noise against it (changed pixels anywhere over |A|).
+        """
+        key = ("reference", rep.index)
+        if key not in self._cache:
+            self._cache[key] = np.where(self.annotated_set(rep), self.to_scene(self.clean_train), 0)
+        return self._cache[key]
 
     def region_map(self, rep: Repeat) -> np.ndarray:
         """Scene-frame map: 1 dev, 2 test, 3 buffer, 0 outside / unlabelled.
@@ -847,18 +887,38 @@ def _short(name: str) -> str:
             .replace("_labels", "").replace("percent", "%"))
 
 
-def _noise_domain(view: "DatasetView", rep: "Repeat") -> np.ndarray:
-    """Where noisy labels were generated: the dev region, or the whole training frame (official splits)."""
-    if view.official:
-        return view.to_scene(np.ones(view.clean_train.shape, dtype=bool))
-    return view.region_map(rep) == DEV
+def _noise_rate(weak: np.ndarray, reference: np.ndarray) -> float | None:
+    """Noise rate: pixels changed vs the reference labels of A (flipped, extended beyond A or cut
+    back to background) over |A|, as the generator counts it. Pass whole scenes."""
+    labelled = int(np.count_nonzero(reference))
+    return float(np.count_nonzero(weak != reference)) / labelled if labelled else None
 
 
-def _noise_rate(weak: np.ndarray, clean: np.ndarray) -> float | None:
-    """Noise rate: labels changed vs the clean labels (flipped, extended into or cut back to
-    background) over the clean labelled pixels, as the generator counts it."""
-    labelled = int(np.count_nonzero(clean))
-    return float(np.count_nonzero(weak != clean)) / labelled if labelled else None
+# Outline of A: thin and saturated red, so it stands out on the grey base, the class colours and the
+# white noise-type panel while covering only a sliver of the edge pixels.
+A_EDGE = "#ff0000"
+A_EDGE_WIDTH = 0.4
+# Above the label rasters (images draw at zorder 0), below point markers (collections at 1).
+A_EDGE_ZORDER = 0.5
+
+
+def _annotated_outline(ax, mask: np.ndarray, linewidth: float = A_EDGE_WIDTH) -> None:
+    """Solid outline of the annotated set A along pixel edges, so labels moved across it
+    (boundary noise) show. Drawn over the label rasters but under point markers, so it hides
+    no point label. ``mask`` is in the panel's pixel frame."""
+    mask = np.asarray(mask, dtype=bool)
+    if not mask.any() or mask.all():
+        return
+    k = 4  # sub-pixel grid: the 0.5 level then runs along the pixel edges, not the centres
+    up = np.kron(mask.astype(np.uint8), np.ones((k, k), dtype=np.uint8))
+    h, w = mask.shape
+    ys = (np.arange(h * k) + 0.5) / k - 0.5
+    xs = (np.arange(w * k) + 0.5) / k - 0.5
+    ax.contour(xs, ys, up, levels=[0.5], colors=A_EDGE, linewidths=linewidth, zorder=A_EDGE_ZORDER)
+
+
+def _annotated_handle() -> matplotlib.lines.Line2D:
+    return matplotlib.lines.Line2D([], [], color=A_EDGE, linewidth=A_EDGE_WIDTH, label="Boundary of A")
 
 
 # ---------------------------------------------------------------------- plots
@@ -880,10 +940,11 @@ def plot_overview(view: DatasetView, rep: Repeat, out: Path, dpi: int) -> None:
     _draw_regions(axes[2], view, region)
     _train_crop_outline(axes[2], view)
     n_dev = int(np.sum((region == DEV) & (clean != 0)))
+    n_a = int(np.count_nonzero(view.annotated_set(rep)))
     n_test = int(np.sum(test_raster != 0))
     axes[2].set_title(
         ("dev = official training labels\ntest = official test labels" if view.official
-         else f"dev / test regions (repeat {rep.index})") + f"\nlabelled px: dev {n_dev}, test {n_test}"
+         else f"dev / test regions (repeat {rep.index})") + f"\nlabelled px: dev {n_dev} (A {n_a}), test {n_test}"
     )
     _base(axes[3], view)
     _draw_labels(axes[3], view, test_raster, marker_size=2)
@@ -895,8 +956,9 @@ def plot_overview(view: DatasetView, rep: Repeat, out: Path, dpi: int) -> None:
 
 
 def plot_weak(view: DatasetView, rep: Repeat, out: Path, dpi: int) -> None:
-    clean = view.to_scene(view.clean_train)
-    panels = [("clean", clean, None)] + [(s.name, view.weak_label_scene(s, rep), s) for s in view.sources]
+    reference = view.reference_labels(rep)
+    panels = [("clean labels of A", reference, None)] + [(s.name, view.weak_label_scene(s, rep), s)
+                                                       for s in view.sources]
     fig, axes = _panel_grid(view, len(panels), extra_height=2.2)
     for ax, (name, label, source) in zip(axes, panels):
         _base(ax, view)
@@ -905,8 +967,7 @@ def plot_weak(view: DatasetView, rep: Repeat, out: Path, dpi: int) -> None:
         _train_crop_outline(ax, view)
         title = f"{_short(name)}\n{n} labelled px"
         if source is not None and source.weak_type == "inaccurate_labels":
-            domain = _noise_domain(view, rep)
-            rate = _noise_rate(label[domain], clean[domain])
+            rate = _noise_rate(label, reference)
             title += f"\nnoise rate: {rate:.1%}" if rate is not None else ""
         ax.set_title(title, fontsize=10)
     _class_legend(fig, view)
@@ -945,17 +1006,16 @@ def _split_membership(view: DatasetView, samples: SplitSamples) -> np.ndarray:
     return codes
 
 
-def _uncovered_dev_labels(view: DatasetView, source: WeakLabelSource, rep: Repeat,
-                          membership: np.ndarray) -> np.ndarray | None:
-    """Incomplete labels: labelled dev pixels in no split (should be none)."""
+def _uncovered_annotated(view: DatasetView, source: WeakLabelSource, rep: Repeat,
+                         membership: np.ndarray) -> np.ndarray | None:
+    """Incomplete labels: pixels of A in no split (should be none: A = train + val + unlabeled_train)."""
     if source.weak_type != "incomplete_labels":
         return None
-    dev = view.region_map(rep) == DEV
-    return dev & (view.to_scene(view.clean_train) != 0) & (membership == 0)
+    return view.annotated_set(rep) & (membership == 0)
 
 
 def _uncovered_handle() -> Patch:
-    return Patch(facecolor=UNCOVERED_COLOR, label="labelled dev px in no split")
+    return Patch(facecolor=UNCOVERED_COLOR, label="A px in no split")
 
 
 def plot_split(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path, dpi: int) -> None:
@@ -974,14 +1034,14 @@ def plot_split(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Pat
     if sparse:
         for split in ("train", "val"):
             _draw_samples(ax_map, view, samples.coords[split], SPLIT_COLORS[split], size=14)
-    uncovered = _uncovered_dev_labels(view, source, rep, _split_membership(view, samples))
+    uncovered = _uncovered_annotated(view, source, rep, _split_membership(view, samples))
     short = {"unlabeled_train": "U"}
     counts = [f"{short.get(s, s)} {len(c)}" for s, c in samples.coords.items()]
     title = f"{_short(source.name)}, repeat {rep.index}\n" + ", ".join(counts[:2]) + "\n" + ", ".join(counts[2:])
     if uncovered is not None:
         n_uncovered = int(uncovered.sum())
         _draw_samples(ax_map, view, np.argwhere(uncovered), UNCOVERED_COLOR, size=6, as_raster=n_uncovered > 3000)
-        title += f"\nlabelled dev px in no split: {n_uncovered}"
+        title += f"\nA px in no split: {n_uncovered}"
     ax_map.set_title(title, fontsize=10, color="red" if uncovered is not None and uncovered.any() else "black")
     classes = view.classes
     _count_bars(ax_bar, view, samples, classes)
@@ -1112,23 +1172,16 @@ def _candidate_windows(view: DatasetView, class_map: np.ndarray, weight: np.ndar
 
 
 def _weak_label_windows(view: DatasetView, rep: Repeat, size: int = 96) -> list[tuple[int, int]]:
-    """Crops with many classes inside the area that carries weak labels, then many point labels."""
-    anchor = _first_source(view, "point_labels", *(s.name for s in view.sources))
-    samples = view.samples(anchor, rep)
-    points = np.zeros(view.scene_shape, dtype=np.int64)
-    for split in ("train", "val"):
-        xy = samples.coords[split]
-        points[xy[:, 0], xy[:, 1]] = 1
-    clean = view.to_scene(view.clean_train)
-    return _candidate_windows(view, np.where(_noise_domain(view, rep), clean, 0), points, size)
+    """Crops with many classes of A (the area that carries weak labels), then many pixels of A,
+    so the parts are large enough for the labels inside and the moves of A's boundary to show."""
+    return _candidate_windows(view, view.reference_labels(rep), view.annotated_set(rep).astype(np.int64), size)
 
 
 def _noise_windows(view: DatasetView, rep: Repeat, mixed: WeakLabelSource, size: int = 128) -> list[tuple[int, int]]:
-    """Crops with many classes where noise was generated, then many relabelled pixels."""
-    clean = view.to_scene(view.clean_train)
-    domain = _noise_domain(view, rep)
-    changed = (view.weak_label_scene(mixed, rep) != clean) & domain
-    return _candidate_windows(view, np.where(domain, clean, 0), changed.astype(np.int64), size)
+    """Crops with many classes of A, then many pixels relabelled against A."""
+    reference = view.reference_labels(rep)
+    changed = view.weak_label_scene(mixed, rep) != reference
+    return _candidate_windows(view, reference, changed.astype(np.int64), size)
 
 
 def plot_zoom(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path, dpi: int,
@@ -1145,7 +1198,8 @@ def plot_zoom(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path
     c0 = min(max(0, c0), view.scene_shape[1] - size)
     crop = (slice(r0, r0 + size), slice(c0, c0 + size))
     rgb = view.rgb_window(r0, c0, size)
-    clean = view.to_scene(view.clean_train)[crop]
+    reference = view.reference_labels(rep)[crop]
+    annotated = view.annotated_set(rep)[crop]
     region = view.region_map(rep)[crop]
     weak_panels = [(s.name, view.weak_label_scene(s, rep)[crop]) for s in view.sources]
     n = 4 + len(weak_panels)
@@ -1160,8 +1214,9 @@ def plot_zoom(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path
     _base(axes[0], view, dim=0, rgb=rgb)
     axes[0].set_title(f"RGB, rows {r0}-{r0 + size}\ncols {c0}-{c0 + size}", fontsize=8)
     _base(axes[1], view, rgb=rgb)
-    axes[1].imshow(clean, cmap=cmap, norm=norm, interpolation="nearest")
-    axes[1].set_title("clean / official training labels", fontsize=8)
+    axes[1].imshow(reference, cmap=cmap, norm=norm, interpolation="nearest")
+    _annotated_outline(axes[1], annotated)
+    axes[1].set_title("clean labels of A", fontsize=8)
     _base(axes[2], view, rgb=rgb)
     _draw_regions(axes[2], view, region, factor=1)
     axes[2].set_title(f"regions (repeat {rep.index})", fontsize=8)
@@ -1169,7 +1224,7 @@ def plot_zoom(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path
     ax = axes[3]
     _base(ax, view, rgb=rgb)
     membership = _split_membership(view, samples)
-    uncovered = _uncovered_dev_labels(view, source, rep, membership)
+    uncovered = _uncovered_annotated(view, source, rep, membership)
     member_crop = membership[crop]
     overlay = np.zeros((*member_crop.shape, 4))
     for code, split in enumerate(("train", "val", "test", "unlabeled_train"), start=1):
@@ -1178,7 +1233,7 @@ def plot_zoom(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path
     title = f"{_short(source.name)}\nsplit of every pixel"
     if uncovered is not None:
         overlay[uncovered[crop]] = (*matplotlib.colors.to_rgb(UNCOVERED_COLOR), 1.0)
-        title += f"\nlabelled dev px in no split: {int(uncovered[crop].sum())} here, {int(uncovered.sum())} total"
+        title += f"\nA px in no split: {int(uncovered[crop].sum())} here, {int(uncovered.sum())} total"
     ax.imshow(overlay, interpolation="nearest")
     ax.set_title(title, fontsize=8, color="red" if uncovered is not None and uncovered.any() else "black")
     for ax, (name, label) in zip(axes[4:], weak_panels):
@@ -1187,12 +1242,13 @@ def plot_zoom(view: DatasetView, source: WeakLabelSource, rep: Repeat, out: Path
         if np.count_nonzero(label) < 200:
             ys, xs = np.nonzero(label)
             ax.scatter(xs, ys, c=label[ys, xs], cmap=cmap, norm=norm, s=30, edgecolors="black", linewidths=0.6)
+        _annotated_outline(ax, annotated)
         ax.set_title(f"{_short(name)}\n{np.count_nonzero(label)} px", fontsize=8)
-    shown = set(np.unique(clean).tolist())
+    shown = set(np.unique(reference).tolist())
     for _, label in weak_panels:
         shown |= set(np.unique(label).tolist())
     _class_legend(fig, view, classes=sorted(int(c) for c in shown - {0}) or None)
-    _split_legend(fig, extra=(_uncovered_handle(),))
+    _split_legend(fig, extra=(_uncovered_handle(), _annotated_handle()))
     fig.suptitle(f"{view.name}: zoom, repeat {rep.index}", y=1.03)
     _tight(fig, rect=(0, 0.05, 1, 0.95))
     _save(fig, out / f"zoom_{source.name}_r{rep.index}_{r0}_{c0}_{size}.png", dpi)
@@ -1203,19 +1259,17 @@ def plot_noise(view: DatasetView, rep: Repeat, out: Path, dpi: int) -> None:
     if not noisy_sources:
         print(f"[{view.name}] no inaccurate labels; skipping noise plot.")
         return
-    clean = view.to_scene(view.clean_train)
-    region = view.region_map(rep)
+    reference = view.reference_labels(rep)
     classes = view.classes
     names = ["bg"] + [str(c) for c in classes]
     fig, axes = plt.subplots(1, len(noisy_sources), figsize=(4.6 * len(noisy_sources), 5.2), squeeze=False)
     for ax, source in zip(axes[0], noisy_sources):
         noisy = view.weak_label_scene(source, rep)
-        domain = _noise_domain(view, rep)
-        inside = domain & ((noisy != 0) | (clean != 0))
-        lut = np.zeros(int(max(clean.max(), noisy.max(), max(classes))) + 1, dtype=np.int64)
+        inside = (noisy != 0) | (reference != 0)
+        lut = np.zeros(int(max(reference.max(), noisy.max(), max(classes))) + 1, dtype=np.int64)
         lut[classes] = np.arange(1, len(classes) + 1)
         matrix = np.zeros((len(names), len(names)))
-        np.add.at(matrix, (lut[clean[inside]], lut[noisy[inside]]), 1)
+        np.add.at(matrix, (lut[reference[inside]], lut[noisy[inside]]), 1)
         rows = matrix.sum(axis=1, keepdims=True)
         shown = np.divide(matrix, rows, out=np.zeros_like(matrix), where=rows > 0)
         image = ax.imshow(shown, cmap="viridis", vmin=0, vmax=1)
@@ -1223,12 +1277,12 @@ def plot_noise(view: DatasetView, rep: Repeat, out: Path, dpi: int) -> None:
         ax.set_xticks(range(len(names)), names, fontsize=7, rotation=90)
         ax.set_yticks(range(len(names)), names, fontsize=7)
         ax.set_xlabel("noisy label")
-        ax.set_ylabel("clean label")
-        rate = _noise_rate(noisy[domain], clean[domain])
+        ax.set_ylabel("clean label of A")
+        rate = _noise_rate(noisy, reference)
         ax.set_title(f"{_short(source.name)}\nnoise rate: {rate:.1%}" if rate is not None
                      else _short(source.name), fontsize=9)
-    fig.suptitle(f"{view.name}: clean -> noisy transitions where noise was generated, repeat {rep.index} "
-                 "(row-normalised; bg = unannotated)")
+    fig.suptitle(f"{view.name}: A -> noisy transitions, repeat {rep.index} "
+                 "(row-normalised; bg = outside A)")
     _tight(fig)
     _save(fig, out / f"noise_matrix_r{rep.index}.png", dpi)
 
@@ -1406,14 +1460,20 @@ def _first_source(view: DatasetView, *names: str) -> WeakLabelSource | None:
 
 def paper_weak_labels(view: DatasetView, rep: Repeat, out: Path, dpi: int,
                       window: tuple[int, int, int], filename: str = "fig_weak_labels.png") -> None:
-    """One crop: image, ground truth and one example of every kind of weak label."""
+    """One crop: image, the clean labels of A and one example of every kind of weak label.
+
+    A is the fully supervised reference of the weak labels (the dev labels outside A carry
+    none), so the reference panel shows A, not the full ground truth; the solid line is A's
+    boundary, against which boundary noise shows.
+    """
     r0, c0, size = window
     size = min(size, *view.scene_shape)
     r0 = min(max(0, r0), view.scene_shape[0] - size)
     c0 = min(max(0, c0), view.scene_shape[1] - size)
     crop = (slice(r0, r0 + size), slice(c0, c0 + size))
     rgb = view.rgb_window(r0, c0, size)
-    panels = [("RGB composite", None), ("Ground truth", _full_ground_truth(view)[crop])]
+    annotated = view.annotated_set(rep)[crop]
+    panels = [("RGB composite", None), ("Clean labels of A", view.reference_labels(rep)[crop])]
     for name in ("incomplete_labels_1percent", "incomplete_labels_10percent", "inaccurate_labels"):
         source = _first_source(view, name)
         if source is not None:
@@ -1440,7 +1500,7 @@ def paper_weak_labels(view: DatasetView, rep: Repeat, out: Path, dpi: int,
     for ax in axes[len(panels):]:
         ax.axis("off")
     cmap, norm = view.cmap
-    dev = None if view.official else (view.region_map(rep)[crop] == DEV)
+    outline = annotated.any() and not annotated.all()
     shown = set()
     for index, (ax, (title, label)) in enumerate(zip(axes, panels)):
         if label is None:
@@ -1461,17 +1521,16 @@ def paper_weak_labels(view: DatasetView, rep: Repeat, out: Path, dpi: int,
                 ax.scatter(xs, ys, c=label[ys, xs], cmap=cmap, norm=norm, s=9, edgecolors="black", linewidths=0.3)
             else:
                 ax.imshow(label, cmap=cmap, norm=norm, interpolation="nearest")
-        if dev is not None and index > 1 and dev.any() and not dev.all():
-            ax.contour(dev, levels=[0.5], colors=REGION_EDGE, linewidths=0.5, linestyles="--")
+        if outline and index > 0:
+            _annotated_outline(ax, annotated)
         _letter(ax, index, title)
     _legend(fig, _class_handles(view, sorted(int(c) for c in shown - {0}) or None))
     handles = []
     if noise_type is not None:
         handles += [Patch(facecolor=NOISE_GREYS[c], edgecolor="0.3", linewidth=0.4, label=n)
                     for c, n in NOISE_NAMES.items()]
-    if dev is not None and dev.any() and not dev.all():
-        handles.append(matplotlib.lines.Line2D([], [], color=REGION_EDGE, linestyle="--", linewidth=0.5,
-                                               label="Region boundary"))
+    if outline:
+        handles.append(_annotated_handle())
     if handles:
         _legend(fig, handles)
     _save(fig, out / filename, dpi)
@@ -1549,15 +1608,15 @@ def paper_repeats(view: DatasetView, out: Path, dpi: int) -> None:
 
 
 def _transitions(view: DatasetView, source: WeakLabelSource, rep: Repeat) -> np.ndarray:
-    """Row-normalised clean -> noisy matrix; rows: clean classes, columns: unlabelled + classes."""
+    """Row-normalised A -> noisy matrix over the pixels of A; rows: classes of A, columns: unlabelled + classes."""
     classes = view.classes
-    clean = view.to_scene(view.clean_train)
+    reference = view.reference_labels(rep)
     label = view.weak_label_scene(source, rep)
-    inside = _noise_domain(view, rep) & (clean != 0)
-    lut = np.zeros(int(max(clean.max(), label.max(), max(classes))) + 1, dtype=np.int64)
+    inside = reference != 0
+    lut = np.zeros(int(max(reference.max(), label.max(), max(classes))) + 1, dtype=np.int64)
     lut[classes] = np.arange(1, len(classes) + 1)
     matrix = np.zeros((len(classes) + 1, len(classes) + 1))
-    np.add.at(matrix, (lut[clean[inside]], lut[label[inside]]), 1)
+    np.add.at(matrix, (lut[reference[inside]], lut[label[inside]]), 1)
     matrix = matrix[1:]
     rows = matrix.sum(axis=1, keepdims=True)
     return np.divide(matrix, rows, out=np.zeros_like(matrix), where=rows > 0)
@@ -1569,19 +1628,20 @@ NOISE_SOURCES = (("symmetric_noise_labels", "Symmetric"), ("asymmetric_noise_lab
 
 def paper_noise(view: DatasetView, rep: Repeat, out: Path, dpi: int,
                 window: tuple[int, int, int], filename: str = "fig_noise.png") -> None:
-    """Top: one crop of the clean labels and of every noise type; bottom: their label transitions."""
+    """Top: one crop of the clean labels of A and of every noise type, with A's boundary;
+    bottom: their label transitions over A."""
     sources = [(view.source(name), title) for name, title in NOISE_SOURCES
                if name in {s.name for s in view.sources}]
     if not sources:
         print(f"[{view.name}] no inaccurate labels; skipping fig_noise.")
         return
-    clean = view.to_scene(view.clean_train)
     r0, c0, size = window
     size = min(size, *view.scene_shape)
     r0 = min(max(0, r0), view.scene_shape[0] - size)
     c0 = min(max(0, c0), view.scene_shape[1] - size)
     crop = (slice(r0, r0 + size), slice(c0, c0 + size))
     rgb = view.rgb_window(r0, c0, size)
+    annotated = view.annotated_set(rep)[crop]
     ncols = len(sources) + 1
     panel_w = PRINT_WIDTH_IN / ncols
     fig, axes = plt.subplots(2, ncols, figsize=(PRINT_WIDTH_IN, 2 * (panel_w + 0.3)), squeeze=False,
@@ -1590,12 +1650,14 @@ def paper_noise(view: DatasetView, rep: Repeat, out: Path, dpi: int,
     fig._viz_grid = axes
     cmap, norm = view.cmap
     shown = set()
-    # Clean labels only where noise was generated, so every panel covers the same pixels.
-    domain = _noise_domain(view, rep)[crop]
-    panels = [("Clean labels", np.where(domain, clean[crop], 0))] + [(title, view.weak_label_scene(s, rep)[crop]) for s, title in sources]
+    # The noisy labels are made from the clean labels of A: that is the reference panel, and
+    # A's boundary on every panel shows where the boundary noise grew or receded.
+    panels = [("Clean labels of A", view.reference_labels(rep)[crop])] + [
+        (title, view.weak_label_scene(s, rep)[crop]) for s, title in sources]
     for index, (ax, (title, label)) in enumerate(zip(axes[0], panels)):
         _base(ax, view, rgb=rgb)
         ax.imshow(label, cmap=cmap, norm=norm, interpolation="nearest")
+        _annotated_outline(ax, annotated)
         shown |= set(np.unique(label).tolist())
         _letter(ax, index, title)
     classes = view.classes
@@ -1621,7 +1683,7 @@ def paper_noise(view: DatasetView, rep: Repeat, out: Path, dpi: int,
         ax.tick_params(length=0, pad=1)
         ax.set_xlabel("Noisy label")
         if index == len(panels):
-            ax.set_ylabel("Clean label")
+            ax.set_ylabel("Clean label of A")
         _letter(ax, index, f"{title} transitions")
     # Colour bar in the free first cell of the bottom row.
     holder = axes[1, 0]
@@ -1631,6 +1693,8 @@ def paper_noise(view: DatasetView, rep: Repeat, out: Path, dpi: int,
     cax.yaxis.set_ticks_position("left")
     cax.yaxis.set_label_position("left")
     _legend(fig, _class_handles(view, sorted(int(c) for c in shown - {0}) or None))
+    if annotated.any() and not annotated.all():
+        _legend(fig, [_annotated_handle()])
     _save(fig, out / filename, dpi)
 
 
